@@ -26,12 +26,24 @@ from plateforme.socle.modeles import (
 ORDRE_PRIORITES = [Priorite.URGENT, Priorite.GAIN_RAPIDE, Priorite.CHANTIER, Priorite.FINITION]
 
 
-class Introuvable(LookupError):
-    """Un client, projet ou une tâche demandé n'existe pas."""
+class ErreurPrevue(Exception):
+    """Erreur attendue, dont le message clair en français est montré au modèle."""
 
 
-class DejaExistant(ValueError):
+class Introuvable(ErreurPrevue, LookupError):
+    """Un client, site, projet ou une tâche demandé n'existe pas."""
+
+
+class DejaExistant(ErreurPrevue, ValueError):
     """On tente de créer quelque chose qui existe déjà."""
+
+
+class DonneeInvalide(ErreurPrevue, ValueError):
+    """Une valeur fournie n'a pas le bon format."""
+
+
+class ConfigurationIncomplete(ErreurPrevue):
+    """Une donnée nécessaire (ex. l'ID GA4 d'un site) n'est pas encore enregistrée."""
 
 
 def _client_par_nom(session: Session, nom: str) -> Client:
@@ -40,6 +52,18 @@ def _client_par_nom(session: Session, nom: str) -> Client:
         noms = ", ".join(session.scalars(select(Client.nom).order_by(Client.nom))) or "aucun"
         raise Introuvable(f"Aucun client nommé « {nom} ». Clients existants : {noms}.")
     return client
+
+
+def normaliser_domaine(domaine: str) -> str:
+    return domaine.strip().lower().removeprefix("https://").removeprefix("http://").removeprefix("www.").rstrip("/")
+
+
+def site_par_domaine(session: Session, domaine: str) -> Site:
+    site = session.scalar(select(Site).where(Site.domaine == normaliser_domaine(domaine)))
+    if site is None:
+        sites = ", ".join(session.scalars(select(Site.domaine).order_by(Site.domaine))) or "aucun"
+        raise Introuvable(f"Aucun site « {domaine} ». Sites enregistrés : {sites}.")
+    return site
 
 
 def _projet(session: Session, projet_id: int) -> Projet:
@@ -99,7 +123,7 @@ def ajouter_site(
     type_search_console: TypeProprieteSearchConsole | None = None,
 ) -> dict[str, Any]:
     client = _client_par_nom(session, nom_client)
-    domaine = domaine.strip().lower().removeprefix("https://").removeprefix("http://").rstrip("/")
+    domaine = normaliser_domaine(domaine)
     if session.scalar(select(Site).where(Site.domaine == domaine)) is not None:
         raise DejaExistant(f"Le site {domaine} est déjà enregistré.")
     site = Site(
@@ -113,6 +137,36 @@ def ajouter_site(
     session.add(site)
     session.flush()
     return {"id": site.id, "client": client.nom, "domaine": site.domaine}
+
+
+def configurer_site_google(
+    session: Session,
+    domaine: str,
+    id_propriete_ga4: str | None = None,
+    type_search_console: TypeProprieteSearchConsole | None = None,
+) -> dict[str, Any]:
+    """Enregistre la propriété GA4 et la propriété Search Console d'un site."""
+    site = site_par_domaine(session, domaine)
+    if id_propriete_ga4 is not None:
+        id_propriete_ga4 = id_propriete_ga4.strip().removeprefix("properties/")
+        if not id_propriete_ga4.isdigit():
+            raise DonneeInvalide(
+                f"L'ID de propriété GA4 doit être un nombre (ex. 363001133), pas « {id_propriete_ga4} »."
+            )
+        site.id_propriete_ga4 = id_propriete_ga4
+    if type_search_console is not None:
+        site.type_search_console = type_search_console
+        site.propriete_search_console = (
+            f"sc-domain:{site.domaine}"
+            if type_search_console == TypeProprieteSearchConsole.DOMAINE
+            else f"https://{site.domaine}/"
+        )
+    session.flush()
+    return {
+        "domaine": site.domaine,
+        "id_propriete_ga4": site.id_propriete_ga4,
+        "propriete_search_console": site.propriete_search_console,
+    }
 
 
 def fiche_client(session: Session, nom_client: str) -> dict[str, Any]:

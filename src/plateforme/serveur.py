@@ -11,15 +11,26 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal, TypeVar
 
+from google.api_core.exceptions import GoogleAPICallError
+from googleapiclient.errors import HttpError
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from sqlalchemy.orm import Session, sessionmaker
 
 from plateforme.config import reglages
+from plateforme.connecteurs import services as connecteurs
+from plateforme.connecteurs.identifiants import FournisseursGoogle
 from plateforme.db import creer_moteur, creer_tables, fabrique_sessions, transaction
 from plateforme.socle import services
-from plateforme.socle.modeles import Module, PlateformeSite, Priorite, StatutTache, TypeProjet
+from plateforme.socle.modeles import (
+    Module,
+    PlateformeSite,
+    Priorite,
+    StatutTache,
+    TypeProjet,
+    TypeProprieteSearchConsole,
+)
 
 INSTRUCTIONS = """\
 Plateforme marketing personnelle de Sam (consultant web au Québec).
@@ -34,7 +45,8 @@ ECRITURE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_wo
 T = TypeVar("T")
 
 
-def creer_serveur(fabrique: sessionmaker[Session]) -> MCPServer:
+def creer_serveur(fabrique: sessionmaker[Session], google: FournisseursGoogle | None = None) -> MCPServer:
+    google = google or FournisseursGoogle(reglages())
     serveur = MCPServer(name="plateforme-marketing", title="Plateforme marketing de Sam", instructions=INSTRUCTIONS)
 
     @contextmanager
@@ -42,8 +54,12 @@ def creer_serveur(fabrique: sessionmaker[Session]) -> MCPServer:
         try:
             with transaction(fabrique) as s:
                 yield s
-        except (services.Introuvable, services.DejaExistant) as erreur:
+        except services.ErreurPrevue as erreur:
             raise ToolError(str(erreur)) from erreur
+        except HttpError as erreur:
+            raise ToolError(f"Google a refusé la requête ({erreur.status_code}) : {erreur.reason}") from erreur
+        except GoogleAPICallError as erreur:
+            raise ToolError(f"Google a refusé la requête : {erreur.message}") from erreur
 
     def executer(operation: Callable[[Session], T]) -> T:
         with session() as s:
@@ -105,6 +121,35 @@ def creer_serveur(fabrique: sessionmaker[Session]) -> MCPServer:
     def changer_statut_tache(tache_id: int, statut: Literal["a_faire", "en_cours", "faite"]) -> dict[str, Any]:
         """Change le statut d'une tâche : a_faire, en_cours ou faite."""
         return executer(lambda s: services.changer_statut_tache(s, tache_id, StatutTache(statut)))
+
+    @serveur.tool(annotations=ECRITURE)
+    def configurer_site_google(
+        domaine: str,
+        id_propriete_ga4: str | None = None,
+        type_search_console: Literal["domaine", "prefixe_url"] | None = None,
+    ) -> dict[str, Any]:
+        """Enregistre l'ID de propriété GA4 (un nombre) et le type de propriété Search Console d'un site."""
+        type_sc = TypeProprieteSearchConsole(type_search_console) if type_search_console else None
+        return executer(lambda s: services.configurer_site_google(s, domaine, id_propriete_ga4, type_sc))
+
+    @serveur.tool(annotations=LECTURE)
+    def trafic_site(domaine: str, jours: int = 28) -> dict[str, Any]:
+        """Trafic GA4 d'un site par canal (sessions, utilisateurs, engagement, conversions, revenus),
+        sur les derniers jours complets."""
+        return executer(lambda s: connecteurs.trafic_site(s, google.ga4(), domaine, jours))
+
+    @serveur.tool(annotations=LECTURE)
+    def recherche_organique(
+        domaine: str,
+        jours: int = 28,
+        par: Literal["requete", "page", "pays", "appareil"] = "requete",
+        limite: int = 25,
+    ) -> dict[str, Any]:
+        """Performance Google Search d'un site (clics, impressions, CTR, position), totaux et meilleures
+        lignes par requête, page, pays ou appareil. Les données ont environ 3 jours de retard."""
+        return executer(
+            lambda s: connecteurs.recherche_organique(s, google.search_console(), domaine, jours, par, limite)
+        )
 
     return serveur
 
