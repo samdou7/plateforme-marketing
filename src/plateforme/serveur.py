@@ -2,25 +2,33 @@
 
 Les outils sont de fines enveloppes autour de plateforme.socle.services.
 
-Important : ce serveur n'a pas encore de connexion (OAuth). Il écoute seulement
-sur 127.0.0.1 par défaut et ne doit pas être mis en ligne avant l'ajout de la
-connexion Google de Sam.
+Sans adresse publique configurée, le serveur n'a pas de connexion et n'écoute que
+sur 127.0.0.1 (développement). Avec PLATEFORME_URL_PUBLIQUE, la connexion sécurisée
+est activée : seul le compte Google autorisé peut l'utiliser.
 """
 
+import html
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal, TypeVar
 
 from google.api_core.exceptions import GoogleAPICallError
 from googleapiclient.errors import HttpError
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from plateforme.acces.fournisseur import PORTEE_OUTIL, AccesRefuse, FournisseurAcces
+from plateforme.acces.google_oauth import ErreurGoogle, GoogleOAuth
 
 from plateforme.config import reglages
 from plateforme.connecteurs import services as connecteurs
 from plateforme.connecteurs.identifiants import FournisseursGoogle
+from plateforme.donnees_depart import creer_donnees_depart
 from plateforme.db import creer_moteur, creer_tables, fabrique_sessions, transaction
 from plateforme.socle import services
 from plateforme.socle.modeles import (
@@ -45,9 +53,63 @@ ECRITURE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_wo
 T = TypeVar("T")
 
 
-def creer_serveur(fabrique: sessionmaker[Session], google: FournisseursGoogle | None = None) -> MCPServer:
+def _page(titre: str, message: str, statut: int) -> HTMLResponse:
+    contenu = (
+        '<!doctype html><html lang="fr"><meta charset="utf-8">'
+        f"<title>{html.escape(titre)}</title>"
+        '<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;line-height:1.5">'
+        f"<h1>{html.escape(titre)}</h1><p>{html.escape(message)}</p></body></html>"
+    )
+    return HTMLResponse(contenu, status_code=statut)
+
+
+def reglages_auth(url_publique: str) -> AuthSettings:
+    base = url_publique.rstrip("/")
+    return AuthSettings(
+        issuer_url=base,
+        resource_server_url=f"{base}/mcp",
+        client_registration_options=ClientRegistrationOptions(
+            enabled=True, valid_scopes=[PORTEE_OUTIL], default_scopes=[PORTEE_OUTIL]
+        ),
+        revocation_options=RevocationOptions(enabled=True),
+        required_scopes=[PORTEE_OUTIL],
+        # Nos jetons ne servent qu'à ce serveur ; certains clients n'envoient pas de « resource ».
+        validate_token_resource=False,
+    )
+
+
+def creer_serveur(
+    fabrique: sessionmaker[Session],
+    google: FournisseursGoogle | None = None,
+    acces: FournisseurAcces | None = None,
+    url_publique: str = "",
+) -> MCPServer:
     google = google or FournisseursGoogle(reglages())
-    serveur = MCPServer(name="plateforme-marketing", title="Plateforme marketing de Sam", instructions=INSTRUCTIONS)
+    serveur = MCPServer(
+        name="plateforme-marketing",
+        title="Plateforme marketing de Sam",
+        instructions=INSTRUCTIONS,
+        auth_server_provider=acces,
+        auth=reglages_auth(url_publique) if acces else None,
+    )
+
+    @serveur.custom_route("/sante", methods=["GET"])
+    async def sante(request: Request) -> Response:
+        return JSONResponse({"etat": "ok"})
+
+    if acces is not None:
+
+        @serveur.custom_route("/auth/google/callback", methods=["GET"])
+        async def retour_google(request: Request) -> Response:
+            etat, code = request.query_params.get("state"), request.query_params.get("code")
+            if request.query_params.get("error") or not etat or not code:
+                return _page("Connexion annulée", "La connexion Google n'a pas été complétée.", 400)
+            try:
+                return RedirectResponse(await acces.terminer_connexion_google(etat, code), status_code=302)
+            except AccesRefuse as erreur:
+                return _page("Accès refusé", str(erreur), 403)
+            except ErreurGoogle as erreur:
+                return _page("Erreur de connexion", str(erreur), 502)
 
     @contextmanager
     def session() -> Iterator[Session]:
@@ -158,8 +220,26 @@ def main() -> None:
     config = reglages()
     moteur = creer_moteur(config.url_base_donnees)
     creer_tables(moteur)
-    serveur = creer_serveur(fabrique_sessions(moteur))
-    serveur.run("streamable-http", host=config.hote, port=config.port)
+    fabrique = fabrique_sessions(moteur)
+    with transaction(fabrique) as session:
+        creer_donnees_depart(session)  # sans effet si Fierpapa et Freelance existent déjà
+    acces = None
+    if config.url_publique:
+        secret = config.google_client_secret.get_secret_value()
+        acces = FournisseurAcces(
+            fabrique,
+            GoogleOAuth(
+                config.google_client_id, secret, config.url_publique.rstrip("/") + "/auth/google/callback"
+            ),
+            config.courriel_autorise,
+            secret,
+        )
+    elif config.hote not in ("127.0.0.1", "localhost"):
+        raise SystemExit("Refus de démarrer : sans PLATEFORME_URL_PUBLIQUE, l'outil n'a pas de connexion sécurisée.")
+    google = FournisseursGoogle(config, acces.jeton_google if acces else lambda: None)
+    serveur = creer_serveur(fabrique, google, acces, config.url_publique)
+    # Sans état : Cloud Run peut arrêter ou multiplier les instances à tout moment.
+    serveur.run("streamable-http", host=config.hote, port=config.port, stateless_http=True, json_response=True)
 
 
 if __name__ == "__main__":

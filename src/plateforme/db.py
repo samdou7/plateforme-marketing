@@ -11,13 +11,22 @@ class Base(DeclarativeBase):
     pass
 
 
+def normaliser_url(url: str) -> str:
+    """Neon donne une adresse « postgresql://… » ; SQLAlchemy veut le pilote psycopg 3."""
+    for prefixe in ("postgresql://", "postgres://"):
+        if url.startswith(prefixe):
+            return "postgresql+psycopg://" + url.removeprefix(prefixe)
+    return url
+
+
 def creer_moteur(url: str) -> Engine:
-    return create_engine(url, pool_pre_ping=True)
+    return create_engine(normaliser_url(url), pool_pre_ping=True)
 
 
 def creer_tables(moteur: Engine) -> None:
     # Importé ici pour que toutes les tables soient déclarées avant la création.
-    from plateforme.socle import modeles  # noqa: F401
+    from plateforme.acces import modeles as _acces  # noqa: F401
+    from plateforme.socle import modeles as _socle  # noqa: F401
 
     Base.metadata.create_all(moteur)
 

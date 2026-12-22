@@ -12,6 +12,8 @@ dependencies = [
     "google-auth>=2.63,<3",
     "google-analytics-data>=0.23,<1",
     "google-api-python-client>=2.204,<3",
+    "httpx>=0.28,<1",
+    "cryptography>=46,<52",
 ]
 
 [project.optional-dependencies]
